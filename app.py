@@ -1,0 +1,591 @@
+"""Theabhinaykumar desktop and explicit session approval."""
+import json
+import queue
+import socket
+import threading
+import time
+import tkinter as tk
+from io import BytesIO
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+from PIL import Image, ImageTk
+
+from session import Session
+from transport import PORT, client_handshake, connect, host_handshake, local_ip, new_code, tailnet_ip, verify_peer
+
+Image.MAX_IMAGE_PIXELS = 2_000_000
+
+KEYS = {"Return": "enter", "Escape": "esc", "BackSpace": "backspace",
+        "Control_L": "ctrl", "Control_R": "ctrl", "Shift_L": "shift",
+        "Shift_R": "shift", "Alt_L": "alt", "Alt_R": "alt",
+        "Prior": "pageup", "Next": "pagedown", "Super_L": "win",
+        "Super_R": "win", "Delete": "delete"}
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.events = queue.Queue(256)
+        self.stop = threading.Event()
+        self.listener = None
+        self.pending = None
+        self.session = None
+        self.generation = 0
+        self.approval = None
+        self.held_keys = set()
+        self.held_buttons = set()
+        self.last_motion = 0
+        self.screen_size = None
+        self.photo = None
+        self.input_api = None
+
+        self.camera_photo = None
+        self.screen_origin = (0, 0)
+        self.root.title("Theabhinaykumar")
+        root.geometry("1200x810")
+        root.minsize(900, 680)
+        root.configure(fg_color="#eef2f8")
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+
+        header = self.card(root)
+        header.pack(fill="x", padx=20, pady=(18, 10))
+        brand = ctk.CTkFrame(header, fg_color="transparent")
+        brand.pack(side="left", padx=17, pady=11)
+        self.label(brand, "Theabhinaykumar", 25, True).pack(anchor="w")
+        self.label(brand, "SCREEN SHARE SECURE CONECTION", 11, color="#566680").pack(anchor="w")
+        self.button(header, "End session", self.end, danger=True).pack(side="right", padx=16)
+
+        connection = self.card(root)
+        connection.pack(fill="x", padx=20, pady=(0, 10))
+        self.invite = tk.StringVar()
+        self.button(connection, "Host this laptop", self.host).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="ew")
+        ctk.CTkEntry(connection, textvariable=self.invite, state="readonly", corner_radius=10,
+                     border_color="#d7e0ee").grid(row=0, column=1, padx=(0, 8), pady=(12, 6), sticky="ew")
+        self.button(connection, "Copy invite", self.copy_invite, secondary=True).grid(row=0, column=2, padx=(0, 12), pady=(12, 6), sticky="ew")
+        self.label(connection, "Join a session", 13, True).grid(row=1, column=0, padx=12, pady=(0, 10))
+        self.peer = ctk.CTkEntry(connection, placeholder_text="Paste the invite from the other laptop",
+                                 corner_radius=10, border_color="#d7e0ee")
+        self.peer.grid(row=1, column=1, padx=(0, 8), pady=(0, 10), sticky="ew")
+        self.peer.bind("<Return>", lambda event: self.join())
+        self.button(connection, "Connect", self.join).grid(row=1, column=2, padx=(0, 12), pady=(0, 10), sticky="ew")
+        connection.columnconfigure(1, weight=1)
+
+        self.status = tk.StringVar(value="Idle. Host this laptop or paste an invite.")
+        ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
+                     wraplength=850).pack(fill="x", padx=23, pady=(0, 7))
+        self.approval_bar = self.card(root)
+        self.request_text = self.label(self.approval_bar, "", 13, True)
+        self.request_text.pack(side="left", padx=12, pady=9)
+        self.button(self.approval_bar, "Accept", lambda: self.answer(True)).pack(side="left", padx=5)
+        self.button(self.approval_bar, "Reject", lambda: self.answer(False), secondary=True).pack(side="left", padx=5)
+
+        self.workspace = ctk.CTkFrame(root, fg_color="transparent")
+        self.workspace.pack(fill="both", expand=True, padx=20, pady=(0, 18))
+        self.workspace.rowconfigure(0, weight=1)
+        self.workspace.columnconfigure(0, weight=1)
+        self.workspace.columnconfigure(1, minsize=310)
+
+        stage = ctk.CTkFrame(self.workspace, corner_radius=18, fg_color="#162238")
+        stage.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.label(stage, "Screen share", 16, True, "#f3f6fb").pack(anchor="w", padx=15, pady=(8, 3))
+        self.screen = tk.Canvas(stage, background="#10192b", highlightthickness=0, takefocus=True)
+        self.screen.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        toolbar = ctk.CTkFrame(stage, fg_color="transparent")
+        toolbar.pack(fill="x", padx=10, pady=(0, 10))
+        self.muted = tk.BooleanVar()
+        self.mic_button = ctk.CTkSwitch(toolbar, text="Mute mic", variable=self.muted,
+                                        command=self.mute, text_color="#ffffff", state="disabled")
+        self.mic_button.pack(side="left", padx=8)
+        self.camera_button = self.button(toolbar, "Camera on", self.toggle_camera, secondary=True)
+        self.camera_button.pack(side="left", padx=8)
+        self.share_button = self.button(toolbar, "Pause screen", self.toggle_share, secondary=True)
+        self.share_button.pack(side="left", padx=8)
+        self.control_button = self.button(toolbar, "Pause control", self.toggle_control, secondary=True)
+        self.control_button.pack(side="left", padx=8)
+
+        sidebar = self.card(self.workspace)
+        sidebar.grid(row=0, column=1, sticky="nsew")
+        self.label(sidebar, "Video call", 16, True).pack(anchor="w", padx=13, pady=(9, 4))
+        self.remote_video = self.label(sidebar, "Peer camera off", 13, color="#c2d0e7")
+        self.remote_video.configure(fg_color="#19263c", corner_radius=12, height=147, width=282)
+        self.remote_video.pack(fill="x", padx=12)
+        self.label(sidebar, "Chat & files", 16, True).pack(anchor="w", padx=13, pady=(8, 4))
+        self.history = ctk.CTkTextbox(sidebar, height=100, state="disabled", wrap="word",
+                                      corner_radius=12, fg_color="#edf2f8", text_color="#233552")
+        self.history.pack(fill="both", expand=True, padx=12)
+        self.message = ctk.CTkEntry(sidebar, placeholder_text="Type a message", corner_radius=10,
+                                    border_color="#d7e0ee")
+        self.message.pack(fill="x", padx=12, pady=(8, 5))
+        self.message.bind("<Return>", lambda event: self.chat())
+        actions = ctk.CTkFrame(sidebar, fg_color="transparent")
+        actions.pack(fill="x", padx=12, pady=(0, 11))
+        self.file_button = self.button(actions, "Share file", self.share_file, secondary=True)
+        self.file_button.pack(side="left")
+        self.chat_button = self.button(actions, "Send", self.chat)
+        self.chat_button.pack(side="right")
+        self.set_session_controls()
+        self.placeholder()
+        self.screen.bind("<Motion>", lambda event: self.pointer(event, "move"))
+        self.screen.bind("<ButtonPress>", lambda event: self.pointer(event, "down"))
+        self.screen.bind("<ButtonRelease>", lambda event: self.pointer(event, "up"))
+        self.screen.bind("<MouseWheel>", lambda event: self.pointer(event, "wheel"))
+        self.screen.bind("<KeyPress>", lambda event: self.key(event, "kd"))
+        self.screen.bind("<KeyRelease>", lambda event: self.key(event, "ku"))
+        self.screen.bind("<FocusOut>", lambda event: self.send_input(["release"]))
+        self.root.after(25, self.poll)
+
+    @staticmethod
+    def card(parent):
+        return ctk.CTkFrame(parent, corner_radius=18, fg_color="#ffffff",
+                            border_color="#e1e8f2", border_width=1)
+
+    @staticmethod
+    def label(parent, text, size, bold=False, color="#15243c"):
+        return ctk.CTkLabel(parent, text=text, text_color=color,
+                            font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"))
+
+    @staticmethod
+    def button(parent, text, command, secondary=False, danger=False):
+        fill, hover, ink = "#275de5", "#1d49ba", "#ffffff"
+        if danger:
+            fill, hover, ink = "#fce7e9", "#f8d1d6", "#921d36"
+        elif secondary:
+            fill, hover, ink = "#e9effb", "#d9e4f7", "#233f77"
+        return ctk.CTkButton(parent, text=text, command=command, corner_radius=10,
+                             fg_color=fill, hover_color=hover, text_color=ink, width=90)
+
+    def set_session_controls(self):
+        state = "normal" if self.session else "disabled"
+        for widget in (self.mic_button, self.camera_button, self.file_button, self.chat_button):
+            widget.configure(state=state)
+        host_state = "normal" if self.session and self.session.host else "disabled"
+        self.share_button.configure(state=host_state)
+        self.control_button.configure(state=host_state if self.input_api else "disabled")
+
+    def toggle_camera(self):
+        if self.session:
+            if self.session.camera_enabled.is_set():
+                self.session.camera_enabled.clear()
+                self.camera_button.configure(text="Camera on")
+            else:
+                self.session.camera_enabled.set()
+                self.camera_button.configure(text="Camera off")
+
+    def toggle_share(self):
+        if self.session and self.session.host:
+            self.session.sharing = not self.session.sharing
+            self.share_button.configure(text="Pause screen" if self.session.sharing else "Share screen")
+            if not self.session.sharing:
+                self.release_inputs()
+
+    def toggle_control(self):
+        if self.session and self.session.host:
+            self.session.controlling = not self.session.controlling
+            self.control_button.configure(text="Pause control" if self.session.controlling else "Allow control")
+            if not self.session.controlling:
+                self.release_inputs()
+
+    def share_file(self):
+        session = self.session
+        if not session:
+            return
+        path = filedialog.askopenfilename(parent=self.root, title="Select a file to share")
+        if path and self.session is session and not session.closed.is_set():
+            try:
+                session.files.send_file(path)
+                self.log("File offered. Waiting for the peer to accept.")
+            except (ValueError, OSError) as error:
+                self.log(str(error))
+
+    def receive_file(self, session, offer):
+        name, size = offer
+        accepted = messagebox.askyesno("Incoming file", f"Save {name}? ({size:,} bytes)", parent=self.root)
+        path = filedialog.asksaveasfilename(parent=self.root, initialfile=name,
+                                           title="Save shared file") if accepted else None
+        if self.session is session and not session.closed.is_set():
+            try:
+                session.files.answer(path)
+            except (ValueError, OSError, queue.Full) as error:
+                self.log(str(error) or "Could not respond to the file offer.")
+            else:
+                if path:
+                    self.log(f"Receiving {name}…")
+
+    def draw_camera(self):
+        try:
+            data = self.session.incoming_video.get_nowait()
+        except queue.Empty:
+            return
+        if not data:
+            self.camera_photo = None
+            self.remote_video.configure(image=None, text="Peer camera off")
+            return
+        try:
+            with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+                if image.width > 640 or image.height > 480:
+                    return
+                image.thumbnail((264, 143))
+                self.camera_photo = ctk.CTkImage(image.copy(), size=image.size)
+            self.remote_video.configure(image=self.camera_photo, text="")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return
+
+    def placeholder(self):
+        self.screen.delete("all")
+        self.screen.create_text(20, 20, anchor="nw", fill="white",
+                                text="The remote screen appears here after approval.")
+
+    def copy_invite(self):
+        if self.invite.get():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.invite.get())
+
+    def start_job(self, job, *args):
+        self.end()
+        self.stop = threading.Event()
+        self.status.set("Checking Tailscale and preparing connection…")
+        threading.Thread(target=self.worker, args=(self.generation, self.stop, job, args),
+                         daemon=True).start()
+
+    def host(self):
+        self.start_job(self.serve)
+
+    def join(self):
+        try:
+            ip, code = self.peer.get().split()
+            tailnet_ip(ip)
+            if len(code) != 28 or not code.startswith("TA1-") or not code.isascii():
+                raise ValueError
+        except ValueError:
+            self.status.set("Paste the complete invite from the other laptop.")
+            return
+        self.start_job(self.dial, ip, code)
+
+    def worker(self, generation, stopped, job, args):
+        def emit(event, payload):
+            self.events.put((event, (generation, payload)))
+
+        try:
+            job(stopped, emit, local_ip(), *args)
+        except Exception as error:
+            if not stopped.is_set():
+                emit("failed", str(error))
+
+    def serve(self, stopped, emit, source):
+        code = new_code()
+        with socket.socket() as listener:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            listener.bind((source, PORT))
+            listener.listen(2)
+            listener.settimeout(0.35)
+            emit("hosting", (listener, f"{source} {code}"))
+            while not stopped.is_set():
+                try:
+                    conn, (peer, _) = listener.accept()
+                except TimeoutError:
+                    continue
+                try:
+                    emit("pending", conn)
+                    verify_peer(peer)
+                    if host_handshake(conn, code, lambda: self.ask(stopped, emit, peer)):
+                        listener.close()
+                        emit("connected", Session(conn, True, self.events))
+                        return
+                except (ValueError, OSError, EOFError):
+                    pass
+                conn.close()
+
+    @staticmethod
+    def ask(stopped, emit, peer):
+        reply = queue.Queue(1)
+        deadline = time.monotonic() + 35
+        emit("approval", (peer, reply, deadline))
+        while not stopped.is_set() and time.monotonic() < deadline:
+            try:
+                return reply.get(timeout=0.25)
+            except queue.Empty:
+                pass
+        return False
+
+    def dial(self, stopped, emit, source, peer, code):
+        conn = connect(source, peer)
+        emit("pending", conn)
+        try:
+            if not stopped.is_set() and client_handshake(conn, code):
+                emit("connected", Session(conn, False, self.events))
+                return
+            raise ValueError("Invite rejected, expired or no longer valid.")
+        except Exception:
+            conn.close()
+            raise
+
+    def answer(self, accepted):
+        if self.approval:
+            reply, deadline = self.approval
+            if time.monotonic() < deadline:
+                reply.put_nowait(accepted)
+        self.approval = None
+        self.approval_bar.pack_forget()
+
+    def end(self):
+        self.answer(False)
+        self.generation += 1
+        self.stop.set()
+        if self.listener:
+            self.listener.close()
+            self.listener = None
+        if self.pending:
+            try:
+                self.pending.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.pending.close()
+            self.pending = None
+        if self.session:
+            self.session.close()
+            self.session = None
+        self.release_inputs()
+        self.invite.set("")
+        self.screen_size = None
+        self.photo = None
+        self.camera_photo = None
+        self.remote_video.configure(image=None, text="Peer camera off")
+        self.camera_button.configure(text="Camera on")
+        self.share_button.configure(text="Pause screen")
+        self.control_button.configure(text="Pause control")
+        self.set_session_controls()
+        self.placeholder()
+        self.status.set("Idle. Host this laptop or paste an invite.")
+
+    def quit(self):
+        self.end()
+        self.root.destroy()
+
+    def mute(self):
+        if self.session:
+            self.session.mic = not self.muted.get()
+
+    def log(self, text):
+        self.history.configure(state="normal")
+        self.history.insert("end", text + "\n")
+        self.history.see("end")
+        self.history.configure(state="disabled")
+
+    def chat(self):
+        text = self.message.get().strip()
+        if text and self.session:
+            data = text.encode("utf-8")
+            if len(data) > 4096:
+                self.log("Message is too long.")
+                return
+            self.session.send(b"C", data)
+            self.log("You: " + text)
+            self.message.delete(0, "end")
+
+    def send_input(self, items):
+        if self.session and not self.session.host and self.screen_size:
+            self.session.send(b"I", json.dumps(items).encode())
+
+    def pointer(self, event, action):
+        if not self.screen_size:
+            return
+        width, height = self.screen_size
+        if action == "down":
+            self.screen.focus_set()
+        if action == "move":
+            now = time.monotonic()
+            if now - self.last_motion < 0.04:
+                return
+            self.last_motion = now
+        if action == "down" and event.num in (4, 5):
+            action, button = "wheel", 1 if event.num == 4 else -1
+        elif action == "wheel":
+            button = 1 if event.delta > 0 else -1
+        else:
+            button = event.num if action in ("up", "down") else 0
+        x = max(0, min(1, (event.x - self.screen_origin[0]) / max(1, width - 1)))
+        y = max(0, min(1, (event.y - self.screen_origin[1]) / max(1, height - 1)))
+        self.send_input([action, x, y, button])
+
+    def key(self, event, action):
+        self.send_input([action, KEYS.get(event.keysym, event.keysym.lower())])
+        return "break"
+
+    def release_inputs(self):
+        if self.input_api:
+            api = self.input_api
+            failsafe = api.FAILSAFE
+            api.FAILSAFE = False
+            try:
+                for key in self.held_keys:
+                    api.keyUp(key, _pause=False)
+                for button in self.held_buttons:
+                    api.mouseUp(button=button, _pause=False)
+            finally:
+                api.FAILSAFE = failsafe
+                self.held_keys.clear()
+                self.held_buttons.clear()
+
+    def apply_input(self, command):
+        api = self.input_api
+        if not isinstance(command, list) or not command:
+            return
+        if command == ["release"]:
+            self.release_inputs()
+        elif len(command) == 2 and command[0] in ("kd", "ku"):
+            action, key = command
+            if isinstance(key, str) and key in api.KEYBOARD_KEYS:
+                if action == "kd":
+                    api.keyDown(key, _pause=False)
+                    self.held_keys.add(key)
+                else:
+                    api.keyUp(key, _pause=False)
+                    self.held_keys.discard(key)
+        elif len(command) == 4 and command[0] in ("move", "down", "up", "wheel"):
+            action, x, y, button = command
+            if not all(type(v) in (float, int) and 0 <= v <= 1 for v in (x, y)) or type(button) is not int:
+                return
+            width, height = api.size()
+            api.moveTo(max(1, min(width - 2, round(x * (width - 1)))),
+                       max(1, min(height - 2, round(y * (height - 1)))), _pause=False)
+            buttons = {1: "left", 2: "middle", 3: "right"}
+            if action == "wheel" and button in (-1, 1):
+                api.scroll(button, _pause=False)
+            elif action == "down" and button in buttons:
+                api.mouseDown(button=buttons[button], _pause=False)
+                self.held_buttons.add(buttons[button])
+            elif action == "up" and button in buttons:
+                api.mouseUp(button=buttons[button], _pause=False)
+                self.held_buttons.discard(buttons[button])
+
+    def draw_frame(self):
+        try:
+            data = self.session.incoming_frame.get_nowait()
+        except queue.Empty:
+            return
+        if not data:
+            self.screen_size = None
+            self.screen.delete("all")
+            self.screen.create_text(20, 20, anchor="nw", fill="white", text="Peer paused screen sharing.")
+            return
+        try:
+            with Image.open(BytesIO(data), formats=["JPEG"]) as image:
+                if image.width > 1280 or image.height > 800:
+                    raise ValueError("Unexpected screen size.")
+                image.thumbnail((max(1, self.screen.winfo_width()), max(1, self.screen.winfo_height())))
+                self.screen_size = image.size
+                self.photo = ImageTk.PhotoImage(image)
+            self.screen.delete("all")
+            self.screen_origin = ((self.screen.winfo_width() - self.screen_size[0]) // 2,
+                                  (self.screen.winfo_height() - self.screen_size[1]) // 2)
+            self.screen.create_image(*self.screen_origin, anchor="nw", image=self.photo)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            self.end()
+            self.status.set("Session ended after an invalid screen frame.")
+
+    def process(self, event, data):
+        if event in ("input", "chat", "file_offer", "file_note", "camera_error", "screen_error", "audio_error"):
+            session, payload = data
+            if session is not self.session or session.closed.is_set():
+                return
+            if event == "chat":
+                self.log("Peer: " + payload)
+            elif event == "file_offer":
+                self.root.after_idle(self.receive_file_if_current, session, payload)
+            elif event == "file_note":
+                self.log(payload)
+            elif event == "camera_error":
+                self.camera_button.configure(text="Camera on")
+                self.log(f"Camera unavailable: {payload}")
+            elif event == "screen_error":
+                self.share_button.configure(text="Screen unavailable", state="disabled")
+                self.control_button.configure(state="disabled")
+                self.release_inputs()
+                self.log(f"Screen unavailable: {payload}")
+            elif event == "audio_error":
+                self.mic_button.configure(state="disabled")
+                self.log(f"Voice unavailable: {payload}")
+            elif session.sharing and session.controlling:
+                try:
+                    self.apply_input(payload)
+                except Exception as error:
+                    self.end()
+                    self.status.set(f"Remote control ended: {error}")
+            return
+        generation, payload = data
+        if generation != self.generation:
+            if event == "connected":
+                payload.close()
+            elif event == "hosting":
+                payload[0].close()
+            elif event == "pending":
+                payload.close()
+            return
+        if event == "failed":
+            self.end()
+            self.status.set("Connection failed. " + payload)
+        elif event == "hosting":
+            self.listener, invite = payload
+            self.invite.set(invite)
+            self.status.set("Hosting. Share the invite privately. Voice, screen and control require your approval.")
+        elif event == "pending":
+            self.pending = payload
+        elif event == "approval":
+            peer, reply, deadline = payload
+            self.approval = (reply, deadline)
+            self.request_text.configure(text=f"{peer} requests screen, control, mic and chat. Camera and files are optional.")
+            self.approval_bar.pack(before=self.workspace, fill="x", padx=20, pady=(0, 8))
+        elif event == "connected":
+            self.session = payload
+            self.pending = None
+            self.listener = None
+            self.invite.set("")
+            try:
+                if payload.host:
+                    import pyautogui
+                    self.input_api = pyautogui
+            except Exception as error:
+                payload.controlling = False
+                self.input_api = None
+                self.log(f"Desktop control unavailable: {error}")
+            self.mute()
+            self.set_session_controls()
+            payload.start()
+            self.status.set("Connected • Microphone follows Mute mic • End session disconnects both laptops")
+            if payload.host:
+                self.screen.delete("all")
+                self.screen.create_text(20, 20, anchor="nw", fill="white",
+                                        text="Your screen is being shared. Use the controls below to pause access.")
+
+    def receive_file_if_current(self, session, payload):
+        if self.session is session and not session.closed.is_set():
+            self.receive_file(session, payload)
+
+    def poll(self):
+        for _ in range(32):
+            try:
+                event, data = self.events.get_nowait()
+            except queue.Empty:
+                break
+            self.process(event, data)
+        if self.approval and time.monotonic() >= self.approval[1]:
+            self.answer(False)
+        if self.session:
+            if self.session.closed.is_set():
+                self.end()
+                self.status.set("Session disconnected.")
+            else:
+                self.draw_camera()
+                if not self.session.host:
+                    self.draw_frame()
+        self.root.after(25, self.poll)
+
+
+if __name__ == "__main__":
+    ctk.set_appearance_mode("light")
+    root = ctk.CTk()
+    App(root)
+    root.mainloop()
