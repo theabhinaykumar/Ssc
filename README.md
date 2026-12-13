@@ -35,7 +35,14 @@ Linux remote control and screen capture target an active X11 desktop. If UFW blo
 3. Once accepted, screen sharing, mouse and keyboard control, two-way mic audio, and chat are available. To send video, each participant clicks **Camera on**. **Share file** sends a request that the receiver can decline or save to a chosen location.
 4. The host can separately pause the screen or remote control. Use **Mute mic** to mute local audio and **End session** to disconnect.
 
-The app listens only after you click **Host this laptop**. It stops listening when a peer connects or when hosting ends. The separate Tailscale service can stay connected. Both laptops need the same version of the app.
+The app listens only after you click **Host this laptop**. During an approved session the host retains the bound listener for reconnect, without accepting new sessions. End session or closing the app stops hosting. The separate Tailscale service can stay connected. Both laptops need the same version of the app.
+
+## Connection and input improvements
+
+- The host key defaults to a cryptographically generated 10-digit number. Use **New key** for another number, or enter a custom 10–32 character lowercase alphanumeric key. Uppercase letters are normalized to lowercase. Copy the full invite (Tailscale IP and key) to the other laptop. Only verified Tailscale peers can request access; the host must approve each session.
+- Unexpected transport failures trigger bounded reconnect attempts with the same invite and previously approved peer, with a 90-second retry window. The host must accept again. Explicit End session does not intentionally retry. A changed Tailscale IP requires a new invite.
+- Remote typing and clicks work only over the actual shared image; click inside once to focus the keyboard. Leaving the image or losing focus releases held input. Local chat and controls remain local.
+- The connection light uses measured round-trip latency, recent probe replies and screen send delays: green good, yellow slow, red degraded. It also shows current session download/upload traffic in Mbps and measured screen FPS (not ISP capacity). Capture adapts to target 20/12/5 FPS and reduces image size and byte budget on degraded connections; actual FPS depends on CPU/network.
 
 ## Screen viewer controls
 
