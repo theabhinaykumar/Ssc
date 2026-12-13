@@ -3,10 +3,14 @@ import socket
 import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from app import App
 
 from link_monitor import LinkMonitor, link_state, stream_profile
 from session import Session
-from transport import new_code, normalize_code
+from transport import client_handshake, new_code, normalize_code
 
 
 class NetworkTests(unittest.TestCase):
@@ -55,6 +59,43 @@ class NetworkTests(unittest.TestCase):
             for worker in workers:
                 worker.join(3)
                 self.assertFalse(worker.is_alive())
+
+
+    def test_same_key_reconnect_requires_fresh_approval(self):
+        events = queue.Queue()
+        approvals = []
+        fake = SimpleNamespace(events=queue.Queue(),
+                               ask=lambda stop, emit, peer: approvals.append(peer) or True)
+        stop = threading.Event()
+        code = new_code()
+        listener = None
+        try:
+            with patch("app.PORT", 0), patch("app.verify_peer", lambda peer: peer):
+                for _ in range(2):
+                    worker = threading.Thread(target=App.serve, args=(
+                        fake, stop, lambda event, data: events.put((event, data)),
+                        "127.0.0.1", code, "127.0.0.1", listener))
+                    worker.start()
+                    event, (bound, invite) = events.get(timeout=3)
+                    self.assertEqual(event, "hosting")
+                    self.assertTrue(invite.endswith(code))
+                    if listener is not None:
+                        self.assertIs(bound, listener)
+                    listener = bound
+                    with socket.create_connection(listener.getsockname(), timeout=3) as client:
+                        self.assertTrue(client_handshake(client, code))
+                        self.assertEqual(events.get(timeout=3)[0], "pending")
+                        event, session = events.get(timeout=3)
+                        self.assertEqual(event, "connected")
+                        self.assertEqual(session.approved_peer, "127.0.0.1")
+                        session.close()
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+            self.assertEqual(approvals, ["127.0.0.1", "127.0.0.1"])
+        finally:
+            stop.set()
+            if listener is not None:
+                listener.close()
 
 
 if __name__ == "__main__":
