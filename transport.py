@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import secrets
+import re
 import shutil
 import socket
 import struct
@@ -13,7 +14,7 @@ PORT = 47692
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 HEADER = struct.Struct("!cI")
 LIMITS = {b"T": 64, b"Y": 0, b"N": 0, b"X": 0, b"J": 1_000_000,
-          b"P": 0, b"C": 4096, b"A": 640, b"I": 256, b"V": 256_000, b"O": 4096, b"D": 64,
+          b"P": 0, b"Q": 8, b"R": 8, b"C": 4096, b"A": 640, b"I": 256, b"V": 256_000, b"O": 4096, b"D": 64,
           b"B": 16384, b"E": 0, b"F": 1}
 
 
@@ -48,7 +49,14 @@ def verify_peer(value):
 
 
 def new_code():
-    return "TA1-" + secrets.token_urlsafe(18)
+    return f"{secrets.randbelow(10**10):010d}"
+
+
+def normalize_code(value):
+    code = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9]{10,32}", code):
+        raise ValueError("Use a key of 10–32 lowercase letters or digits.")
+    return code
 
 
 def pack(kind, data=b""):
@@ -77,7 +85,7 @@ def receive(conn):
 def host_handshake(conn, code, request_approval):
     conn.settimeout(5)
     kind, supplied = receive(conn)
-    if kind != b"T" or not hmac.compare_digest(supplied, code.encode("ascii")):
+    if kind != b"T" or not hmac.compare_digest(supplied, normalize_code(code).encode("ascii")):
         conn.sendall(pack(b"N"))
         return False
     accepted = request_approval()
