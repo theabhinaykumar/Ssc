@@ -66,6 +66,7 @@ class App:
         self.button(header, "End session", self.end, danger=True).pack(side="right", padx=16)
 
         connection = self.card(root)
+        self.connection_panel = connection
         connection.pack(fill="x", padx=20, pady=(0, 10))
         self.invite = tk.StringVar()
         self.button(connection, "Host this laptop", self.host).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="ew")
@@ -81,8 +82,9 @@ class App:
         connection.columnconfigure(1, weight=1)
 
         self.status = tk.StringVar(value="Idle. Host this laptop or paste an invite.")
-        ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
-                     wraplength=850).pack(fill="x", padx=23, pady=(0, 7))
+        self.status_label = ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
+                                         wraplength=850)
+        self.status_label.pack(fill="x", padx=23, pady=(0, 7))
         self.approval_bar = self.card(root)
         self.request_text = self.label(self.approval_bar, "", 13, True)
         self.request_text.pack(side="left", padx=12, pady=9)
@@ -136,7 +138,7 @@ class App:
         self.control_button.pack(side="left", padx=8)
         self.quality_menu = ctk.CTkOptionMenu(stage, values=["Standard", "HD"],
                                              command=self.change_quality, width=100)
-        self.quality_menu.pack(anchor="w", padx=15, pady=(0, 8))
+        self.quality_menu.set("Standard")
 
         sidebar = self.card(self.workspace)
         self.sidebar = sidebar
@@ -201,6 +203,10 @@ class App:
         for widget in (self.zoom_menu, self.focus_button, self.view_button):
             widget.configure(state=viewer_state)
         self.quality_menu.configure(state=host_state)
+        if host_state == "normal":
+            self.quality_menu.pack(anchor="w", padx=15, pady=(0, 8))
+        else:
+            self.quality_menu.pack_forget()
 
     def toggle_camera(self):
         if self.session:
@@ -308,10 +314,12 @@ class App:
         self.focus_view = not self.focus_view
         if self.focus_view:
             self.sidebar.grid_remove()
+            self.connection_panel.pack_forget()
             self.workspace.columnconfigure(1, minsize=0)
         else:
             self.workspace.columnconfigure(1, minsize=310)
             self.sidebar.grid()
+            self.connection_panel.pack(before=self.status_label, fill="x", padx=20, pady=(0, 10))
         self.focus_button.configure(text="Restore panels" if self.focus_view else "Focus view")
         self.resize_view()
 
