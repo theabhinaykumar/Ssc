@@ -501,6 +501,7 @@ class App:
                 self.camera_button.configure(text="Camera on")
                 self.log(f"Camera unavailable: {payload}")
             elif event == "screen_error":
+                session.controlling = False
                 self.share_button.configure(text="Screen unavailable", state="disabled")
                 self.control_button.configure(state="disabled")
                 self.release_inputs()
@@ -512,8 +513,14 @@ class App:
                 try:
                     self.apply_input(payload)
                 except Exception as error:
-                    self.end()
-                    self.status.set(f"Remote control ended: {error}")
+                    session.controlling = False
+                    self.control_button.configure(text="Allow control")
+                    try:
+                        self.release_inputs()
+                    except Exception as release_error:
+                        self.log(f"Could not release desktop input: {release_error}")
+                    self.log(f"Remote control paused: {error}")
+                    self.status.set("Connected • Remote control paused after an input error")
             return
         generation, payload = data
         if generation != self.generation:
@@ -543,6 +550,15 @@ class App:
             self.pending = None
             self.listener = None
             self.invite.set("")
+            self.input_api = None
+            self.mute()
+            try:
+                # Start the socket workers before potentially slow desktop imports.
+                payload.start()
+            except (OSError, RuntimeError) as error:
+                self.end()
+                self.status.set(f"Session startup failed: {type(error).__name__}: {error}")
+                return
             try:
                 if payload.host:
                     import pyautogui
@@ -551,9 +567,7 @@ class App:
                 payload.controlling = False
                 self.input_api = None
                 self.log(f"Desktop control unavailable: {error}")
-            self.mute()
             self.set_session_controls()
-            payload.start()
             self.status.set("Connected • Microphone follows Mute mic • End session disconnects both laptops")
             if payload.host:
                 self.screen.delete("all")
@@ -575,8 +589,10 @@ class App:
             self.answer(False)
         if self.session:
             if self.session.closed.is_set():
+                reason = self.session.disconnect_reason or "Peer disconnected."
                 self.end()
-                self.status.set("Session disconnected.")
+                self.status.set(f"Session disconnected: {reason}")
+                self.log(f"Session disconnected: {reason}")
             else:
                 self.draw_camera()
                 if not self.session.host:
