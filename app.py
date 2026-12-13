@@ -14,7 +14,7 @@ from PIL import Image, ImageTk
 
 from session import Session
 from screen_view import MAX_FRAME_PIXELS, ZOOM_LEVELS, normalized_pointer, valid_frame_size, view_geometry
-from transport import PORT, client_handshake, connect, host_handshake, local_ip, new_code, tailnet_ip, verify_peer
+from transport import PORT, client_handshake, connect, host_handshake, local_ip, new_code, normalize_code, tailnet_ip, verify_peer
 
 Image.MAX_IMAGE_PIXELS = MAX_FRAME_PIXELS
 
@@ -47,6 +47,9 @@ class App:
         self.zoom = "Fit"
         self.focus_view = False
         self.view_only = False
+        self.remote_input_active = False
+        self.reconnect_job = None
+        self.network_refresh = 0
         self.input_api = None
 
         self.camera_photo = None
@@ -79,12 +82,21 @@ class App:
         self.peer.grid(row=1, column=1, padx=(0, 8), pady=(0, 10), sticky="ew")
         self.peer.bind("<Return>", lambda event: self.join())
         self.button(connection, "Connect", self.join).grid(row=1, column=2, padx=(0, 12), pady=(0, 10), sticky="ew")
+        self.host_key = tk.StringVar(value=new_code())
+        self.host_key.trace_add("write", self.lowercase_key)
+        self.label(connection, "Host key", 13, True).grid(row=2, column=0, padx=12, pady=(0, 10))
+        ctk.CTkEntry(connection, textvariable=self.host_key, corner_radius=10).grid(
+            row=2, column=1, padx=(0, 8), pady=(0, 10), sticky="ew")
+        self.button(connection, "New key", lambda: self.host_key.set(new_code()), secondary=True).grid(
+            row=2, column=2, padx=(0, 12), pady=(0, 10), sticky="ew")
         connection.columnconfigure(1, weight=1)
 
         self.status = tk.StringVar(value="Idle. Host this laptop or paste an invite.")
         self.status_label = ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
                                          wraplength=850)
         self.status_label.pack(fill="x", padx=23, pady=(0, 7))
+        self.network_label = self.label(root, "● Offline", 12, True, "#64748b")
+        self.network_label.pack(anchor="w", padx=23, pady=(0, 5))
         self.approval_bar = self.card(root)
         self.request_text = self.label(self.approval_bar, "", 13, True)
         self.request_text.pack(side="left", padx=12, pady=9)
@@ -169,7 +181,8 @@ class App:
         self.screen.bind("<MouseWheel>", lambda event: self.pointer(event, "wheel"))
         self.screen.bind("<KeyPress>", lambda event: self.key(event, "kd"))
         self.screen.bind("<KeyRelease>", lambda event: self.key(event, "ku"))
-        self.screen.bind("<FocusOut>", lambda event: self.send_input(["release"]))
+        self.screen.bind("<FocusOut>", self.deactivate_input)
+        self.screen.bind("<Leave>", self.deactivate_input)
         self.root.after(25, self.poll)
 
     @staticmethod
@@ -365,61 +378,97 @@ class App:
             self.root.clipboard_clear()
             self.root.clipboard_append(self.invite.get())
 
-    def start_job(self, job, *args):
+    def lowercase_key(self, *_):
+        value = self.host_key.get()
+        if value != value.lower():
+            self.host_key.set(value.lower())
+
+    def start_job(self, job, *args, retry=False):
         self.end()
+        self.reconnect_job = (job, args)
         self.stop = threading.Event()
-        self.status.set("Checking Tailscale and preparing connection…")
-        threading.Thread(target=self.worker, args=(self.generation, self.stop, job, args),
+        self.status.set("Reconnecting with the same key; host approval required…" if retry else
+                        "Checking Tailscale and preparing connection…")
+        if retry:
+            self.network_label.configure(text="● Reconnecting", text_color="#dc2626")
+        threading.Thread(target=self.worker, args=(self.generation, self.stop, job, args, retry),
                          daemon=True).start()
 
     def host(self):
-        self.start_job(self.serve)
+        try:
+            code = normalize_code(self.host_key.get())
+        except ValueError as error:
+            self.status.set(str(error))
+            return
+        self.start_job(self.serve, code, None)
 
     def join(self):
         try:
             ip, code = self.peer.get().split()
             tailnet_ip(ip)
-            if len(code) != 28 or not code.startswith("TA1-") or not code.isascii():
-                raise ValueError
+            code = normalize_code(code)
         except ValueError:
             self.status.set("Paste the complete invite from the other laptop.")
             return
         self.start_job(self.dial, ip, code)
 
-    def worker(self, generation, stopped, job, args):
+    def worker(self, generation, stopped, job, args, retry=False):
         def emit(event, payload):
             self.events.put((event, (generation, payload)))
 
-        try:
-            job(stopped, emit, local_ip(), *args)
-        except Exception as error:
-            if not stopped.is_set():
-                emit("failed", str(error))
+        deadline = time.monotonic() + 90 if retry else None
+        while not stopped.is_set():
+            try:
+                job(stopped, emit, local_ip(), *args, deadline=deadline)
+                return
+            except Exception as error:
+                if stopped.is_set():
+                    return
+                if not retry or isinstance(error, ValueError) or time.monotonic() >= deadline:
+                    emit("failed", str(error))
+                    return
+                stopped.wait(2)
 
-    def serve(self, stopped, emit, source):
-        code = new_code()
+    def serve(self, stopped, emit, source, code, expected_peer, deadline=None):
+        attempts = {}
         with socket.socket() as listener:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((source, PORT))
             listener.listen(2)
             listener.settimeout(0.35)
             emit("hosting", (listener, f"{source} {code}"))
             while not stopped.is_set():
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ValueError("Reconnect window expired. Start a new session.")
                 try:
                     conn, (peer, _) = listener.accept()
                 except TimeoutError:
                     continue
                 try:
+                    if expected_peer is not None and peer != expected_peer:
+                        continue
+                    now = time.monotonic()
+                    recent = [t for t in attempts.get(peer, []) if now - t < 60]
+                    if len(recent) >= 5:
+                        continue
+                    attempts[peer] = recent + [now]
                     emit("pending", conn)
                     verify_peer(peer)
                     if host_handshake(conn, code, lambda: self.ask(stopped, emit, peer)):
                         listener.close()
-                        emit("connected", Session(conn, True, self.events))
+                        session = Session(conn, True, self.events)
+                        session.approved_peer = peer
+                        emit("connected", session)
+                        conn = None
                         return
                 except (ValueError, OSError, EOFError):
                     pass
-                conn.close()
+                finally:
+                    if conn is not None:
+                        conn.close()
 
     @staticmethod
     def ask(stopped, emit, peer):
@@ -433,7 +482,7 @@ class App:
                 pass
         return False
 
-    def dial(self, stopped, emit, source, peer, code):
+    def dial(self, stopped, emit, source, peer, code, deadline=None):
         conn = connect(source, peer)
         emit("pending", conn)
         try:
@@ -454,6 +503,9 @@ class App:
         self.approval_bar.pack_forget()
 
     def end(self):
+        self.reconnect_job = None
+        self.remote_input_active = False
+        self.network_label.configure(text="● Offline", text_color="#64748b")
         self.answer(False)
         self.generation += 1
         self.stop.set()
@@ -468,7 +520,8 @@ class App:
             self.pending.close()
             self.pending = None
         if self.session:
-            self.session.close()
+            if not self.session.closed.is_set():
+                self.session.end_gracefully()
             self.session = None
         self.release_inputs()
         self.invite.set("")
@@ -521,15 +574,34 @@ class App:
                 and (not self.view_only or items == ["release"])):
             self.session.send(b"I", json.dumps(items).encode())
 
+    def deactivate_input(self, event=None):
+        if self.remote_input_active:
+            self.send_input(["release"])
+        self.remote_input_active = False
+
+    def cursor_in_image(self):
+        if not self.screen_size or self.view_only:
+            return False
+        x, y = self.screen.winfo_pointerxy()
+        if self.screen.winfo_containing(x, y) is not self.screen:
+            return False
+        return normalized_pointer(self.screen.canvasx(x - self.screen.winfo_rootx()),
+                                  self.screen.canvasy(y - self.screen.winfo_rooty()),
+                                  self.screen_size, self.screen_origin) is not None
+
     def pointer(self, event, action):
         if not self.screen_size or self.view_only:
+            self.deactivate_input()
+            return
+        if not (0 <= event.x < self.screen.winfo_width() and 0 <= event.y < self.screen.winfo_height()):
+            self.deactivate_input()
             return
         point = normalized_pointer(self.screen.canvasx(event.x), self.screen.canvasy(event.y),
                                    self.screen_size, self.screen_origin)
         if point is None:
-            if action == "up":
-                self.send_input(["release"])
+            self.deactivate_input()
             return
+        self.remote_input_active = True
         if action == "up" and event.num in (4, 5):
             return
         if action == "down":
@@ -548,6 +620,10 @@ class App:
         self.send_input([action, *point, button])
 
     def key(self, event, action):
+        if not self.cursor_in_image():
+            self.deactivate_input()
+            return "break"
+        self.remote_input_active = True
         self.send_input([action, KEYS.get(event.keysym, event.keysym.lower())])
         return "break"
 
@@ -678,6 +754,9 @@ class App:
             self.approval_bar.pack(before=self.workspace, fill="x", padx=20, pady=(0, 8))
         elif event == "connected":
             self.session = payload
+            if payload.host and self.reconnect_job:
+                job, args = self.reconnect_job
+                self.reconnect_job = (job, (args[0], payload.approved_peer))
             self.pending = None
             self.listener = None
             self.invite.set("")
@@ -719,12 +798,29 @@ class App:
         if self.session:
             if self.session.closed.is_set():
                 reason = self.session.disconnect_reason or "Peer disconnected."
+                # Retry only unexpected transport failure, never protocol violations or deliberate end.
+                retry = (self.reconnect_job if not self.session.peer_ended and
+                         any(term in reason for term in ("TimeoutError", "ConnectionResetError",
+                             "BrokenPipeError", "ConnectionAbortedError", "EOFError", "OSError")) else None)
                 self.end()
-                self.status.set(f"Session disconnected: {reason}")
                 self.log(f"Session disconnected: {reason}")
+                if retry:
+                    self.start_job(retry[0], *retry[1], retry=True)
+                else:
+                    self.status.set(f"Session disconnected: {reason}")
             else:
+                now = time.monotonic()
+                if now - self.network_refresh >= 1:
+                    self.network_refresh = now
+                    state, rtt, rx, tx, fps = self.session.link.snapshot()
+                    color = {"green": "#16a34a", "yellow": "#ca8a04", "red": "#dc2626"}[state]
+                    name = {"green": "Good", "yellow": "Slow", "red": "Network issue"}[state]
+                    latency = f"{rtt:.0f} ms" if rtt is not None else "measuring"
+                    self.network_label.configure(text=f"● {name} | {latency} | ↓ {rx:.2f} ↑ {tx:.2f} Mbps | {fps:.1f} FPS", text_color=color)
                 self.draw_camera()
                 if not self.session.host:
+                    if self.remote_input_active and not self.cursor_in_image():
+                        self.deactivate_input()
                     self.draw_frame()
         self.root.after(25, self.poll)
 
