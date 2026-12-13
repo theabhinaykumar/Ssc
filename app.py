@@ -386,6 +386,8 @@ class App:
     def start_job(self, job, *args, retry=False):
         self.end()
         self.reconnect_job = (job, args)
+        if job == self.serve and len(args) == 3:
+            self.listener = args[2]
         self.stop = threading.Event()
         self.status.set("Reconnecting with the same key; host approval required…" if retry else
                         "Checking Tailscale and preparing connection…")
@@ -429,15 +431,21 @@ class App:
                     return
                 stopped.wait(2)
 
-    def serve(self, stopped, emit, source, code, expected_peer, deadline=None):
+    def serve(self, stopped, emit, source, code, expected_peer, listener=None, deadline=None):
         attempts = {}
-        with socket.socket() as listener:
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((source, PORT))
-            listener.listen(2)
+        transferred = False
+        existing = listener is not None
+        listener = listener if existing else socket.socket()
+        try:
+            if not existing:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((source, PORT))
+                listener.listen(2)
+            elif listener.getsockname()[0] != source:
+                raise ValueError("Tailscale address changed. Start a new session.")
             listener.settimeout(0.35)
             emit("hosting", (listener, f"{source} {code}"))
             while not stopped.is_set():
@@ -458,10 +466,11 @@ class App:
                     emit("pending", conn)
                     verify_peer(peer)
                     if host_handshake(conn, code, lambda: self.ask(stopped, emit, peer)):
-                        listener.close()
                         session = Session(conn, True, self.events)
                         session.approved_peer = peer
+                        session.host_listener = listener
                         emit("connected", session)
+                        transferred = True
                         conn = None
                         return
                 except (ValueError, OSError, EOFError):
@@ -469,6 +478,9 @@ class App:
                 finally:
                     if conn is not None:
                         conn.close()
+        finally:
+            if not transferred:
+                listener.close()
 
     @staticmethod
     def ask(stopped, emit, peer):
@@ -733,6 +745,8 @@ class App:
         if generation != self.generation:
             if event == "connected":
                 payload.close()
+                if payload.host:
+                    payload.host_listener.close()
             elif event == "hosting":
                 payload[0].close()
             elif event == "pending":
@@ -756,9 +770,9 @@ class App:
             self.session = payload
             if payload.host and self.reconnect_job:
                 job, args = self.reconnect_job
-                self.reconnect_job = (job, (args[0], payload.approved_peer))
+                self.reconnect_job = (job, (args[0], payload.approved_peer, payload.host_listener))
             self.pending = None
-            self.listener = None
+            self.listener = payload.host_listener if payload.host else None
             self.invite.set("")
             self.input_api = None
             self.mute()
@@ -802,6 +816,9 @@ class App:
                 retry = (self.reconnect_job if not self.session.peer_ended and
                          any(term in reason for term in ("TimeoutError", "ConnectionResetError",
                              "BrokenPipeError", "ConnectionAbortedError", "EOFError", "OSError")) else None)
+                if retry and self.session.host:
+                    # Retain the bound listening socket to avoid Windows rebind/TIME_WAIT.
+                    self.listener = None
                 self.end()
                 self.log(f"Session disconnected: {reason}")
                 if retry:
