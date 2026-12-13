@@ -37,6 +37,14 @@ Linux remote control and screen capture target an active X11 desktop. If UFW blo
 
 The app listens only after you click **Host this laptop**. It stops listening when a peer connects or when hosting ends. The separate Tailscale service can stay connected. Both laptops need the same version of the app.
 
+## Screen viewer controls
+
+- The receiving laptop can choose **Fit** (default, follows the available application area), or 50%, 75%, 100%, 125%, 150% or 200% of the received frame. The image keeps its original aspect ratio. Use the horizontal and vertical scrollbars at larger zoom levels.
+- **Focus view** hides the connection panel and chat/video sidebar to make the screen bigger; **Restore panels** brings them back. End session remains visible.
+- **View only** stops local remote-input sending, and **Enable input** restores it. Host approval and host-side Pause control still take precedence.
+- The host can choose **Standard** (up to 1280×800) or **HD** (up to 1920×1080, or portrait equivalent). HD uses more bandwidth/CPU; the encoder reduces quality/size for complex frames to stay within the packet limit. 100% refers to the received frame, not necessarily the physical monitor resolution.
+- Update both laptops before enabling HD; older receivers can reject larger frames.
+
 ## Current scope
 
 - Remote mouse and keyboard within the logged-in user's desktop. Windows UAC secure desktop, login screens, Wayland screen capture and multi-monitor selection are outside the current scope.
@@ -47,4 +55,4 @@ The app listens only after you click **Host this laptop**. It stops listening wh
 
 ## Source and verification
 
-All app source, dependencies, launchers and protocol tests are included. From this folder, run `python -m unittest -v` to check the protocol. The tests cover invite approval, camera/audio/screen/chat/control packet routing and file transfer. They do not exercise physical microphones, webcams, operating-system input or the desktop window. Verify those with the two laptops on separate networks.
+All app source, dependencies, launchers and protocol tests are included. From this folder, run `python -m unittest -v` to check the protocol. The tests cover invite approval, camera/audio/screen/chat/control packet routing, file transfer, delayed session startup, screen encoding, zoom and scroll geometry, and the Tk viewer with simulated input. Install the app dependencies first. On headless Linux, use `xvfb-run -a python -m unittest -v`. The tests do not exercise physical microphones, webcams, OS input injection or real cross-network screen capture; verify those with the two laptops on separate networks.
