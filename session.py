@@ -9,11 +9,16 @@ from io import BytesIO
 from file_transfer import FileTransfer
 from transport import pack, receive
 
+HEARTBEAT_INTERVAL = 2
+SESSION_TIMEOUT = 30
+
 
 class Session:
     def __init__(self, conn, host, events):
         self.conn, self.host, self.events = conn, host, events
         self.closed = threading.Event()
+        self.close_lock = threading.Lock()
+        self.disconnect_reason = None
         self.controls = queue.Queue(128)
         self.outgoing_audio = queue.Queue(8)
         self.incoming_audio = queue.Queue(8)
@@ -36,13 +41,17 @@ class Session:
             pass
 
     def start(self):
-        self.conn.settimeout(8)
+        self.conn.settimeout(SESSION_TIMEOUT)
         self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for task in (self.read, self.write, self.audio, self.camera, *((self.capture,) if self.host else ())):
             threading.Thread(target=task, daemon=True).start()
 
-    def close(self):
-        self.closed.set()
+    def close(self, reason=None):
+        with self.close_lock:
+            if self.closed.is_set():
+                return
+            self.disconnect_reason = reason or "Session ended."
+            self.closed.set()
         try:
             self.conn.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -65,12 +74,12 @@ class Session:
                         continue
                     self.conn.sendall(pack(kind, payload))
                     last = time.monotonic()
-                if time.monotonic() - last > 2:
+                if time.monotonic() - last >= HEARTBEAT_INTERVAL:
                     self.conn.sendall(pack(b"P"))
                     last = time.monotonic()
                 self.closed.wait(0.008)
-        except (OSError, ValueError):
-            self.close()
+        except (OSError, ValueError) as error:
+            self.close(f"Send failed: {type(error).__name__}: {error}")
 
     def read(self):
         try:
@@ -90,8 +99,8 @@ class Session:
                     self.events.put(("input", (self, json.loads(payload))), timeout=2)
                 elif kind != b"P":
                     raise ValueError("Unexpected session packet.")
-        except (OSError, EOFError, TypeError, ValueError, queue.Full, RecursionError):
-            self.close()
+        except (OSError, EOFError, TypeError, ValueError, queue.Full, RecursionError) as error:
+            self.close(f"Receive failed: {type(error).__name__}: {error}")
 
     @staticmethod
     def latest(target, item):
