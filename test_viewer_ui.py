@@ -47,6 +47,18 @@ class ViewerUITest(unittest.TestCase):
             app.pointer(event, "down")
             import json
             self.assertEqual(json.loads(sent[-1][1]), ["down", *point, 1])
+            # Leaving the image (including a drag outside the canvas) releases input.
+            app.pointer(SimpleNamespace(x=-10, y=50, num=1), "up")
+            self.assertEqual(json.loads(sent[-1][1]), ["release"])
+            count = len(sent)
+            app.cursor_in_image = lambda: False
+            app.key(SimpleNamespace(keysym="a"), "kd")
+            self.assertEqual(len(sent), count)
+            app.cursor_in_image = lambda: True
+            app.key(SimpleNamespace(keysym="a"), "kd")
+            self.assertEqual(json.loads(sent[-1][1]), ["kd", "a"])
+            app.deactivate_input()
+            self.assertEqual(json.loads(sent[-1][1]), ["release"])
             app.toggle_view_only()
             self.assertEqual(json.loads(sent[-1][1]), ["release"])
             count = len(sent)
