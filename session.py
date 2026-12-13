@@ -4,9 +4,9 @@ import queue
 import socket
 import threading
 import time
-from io import BytesIO
 
 from file_transfer import FileTransfer
+from screen_view import encode_screen
 from transport import pack, receive
 
 HEARTBEAT_INTERVAL = 2
@@ -31,6 +31,7 @@ class Session:
         self.files = FileTransfer(self)
         self.mic = True
         self.sharing = True
+        self.screen_hd = False
         self.controlling = True
 
     @staticmethod
@@ -164,11 +165,8 @@ class Session:
                     if self.outgoing_frame.empty():
                         shot = screen.grab(monitor)
                         picture = Image.frombytes("RGB", shot.size, shot.rgb)
-                        picture.thumbnail((1280, 800))
-                        output = BytesIO()
-                        picture.save(output, "JPEG", quality=55)
-                        frame = output.getvalue()
-                        if len(frame) <= 1_000_000:
+                        frame = encode_screen(picture, self.screen_hd)
+                        if frame is not None:
                             self.offer(self.outgoing_frame, (b"J", frame))
                     self.closed.wait(0.1)
         except Exception as error:

@@ -13,9 +13,10 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from session import Session
+from screen_view import MAX_FRAME_PIXELS, ZOOM_LEVELS, normalized_pointer, valid_frame_size, view_geometry
 from transport import PORT, client_handshake, connect, host_handshake, local_ip, new_code, tailnet_ip, verify_peer
 
-Image.MAX_IMAGE_PIXELS = 2_000_000
+Image.MAX_IMAGE_PIXELS = MAX_FRAME_PIXELS
 
 KEYS = {"Return": "enter", "Escape": "esc", "BackSpace": "backspace",
         "Control_L": "ctrl", "Control_R": "ctrl", "Shift_L": "shift",
@@ -39,6 +40,13 @@ class App:
         self.last_motion = 0
         self.screen_size = None
         self.photo = None
+        self.frame_image = None
+        self.screen_item = None
+        self.screen_layout = None
+        self.resize_pending = False
+        self.zoom = "Fit"
+        self.focus_view = False
+        self.view_only = False
         self.input_api = None
 
         self.camera_photo = None
@@ -58,6 +66,7 @@ class App:
         self.button(header, "End session", self.end, danger=True).pack(side="right", padx=16)
 
         connection = self.card(root)
+        self.connection_panel = connection
         connection.pack(fill="x", padx=20, pady=(0, 10))
         self.invite = tk.StringVar()
         self.button(connection, "Host this laptop", self.host).grid(row=0, column=0, padx=12, pady=(12, 6), sticky="ew")
@@ -73,8 +82,9 @@ class App:
         connection.columnconfigure(1, weight=1)
 
         self.status = tk.StringVar(value="Idle. Host this laptop or paste an invite.")
-        ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
-                     wraplength=850).pack(fill="x", padx=23, pady=(0, 7))
+        self.status_label = ctk.CTkLabel(root, textvariable=self.status, text_color="#42536b", anchor="w",
+                                         wraplength=850)
+        self.status_label.pack(fill="x", padx=23, pady=(0, 7))
         self.approval_bar = self.card(root)
         self.request_text = self.label(self.approval_bar, "", 13, True)
         self.request_text.pack(side="left", padx=12, pady=9)
@@ -90,8 +100,30 @@ class App:
         stage = ctk.CTkFrame(self.workspace, corner_radius=18, fg_color="#162238")
         stage.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         self.label(stage, "Screen share", 16, True, "#f3f6fb").pack(anchor="w", padx=15, pady=(8, 3))
-        self.screen = tk.Canvas(stage, background="#10192b", highlightthickness=0, takefocus=True)
-        self.screen.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        viewbar = ctk.CTkFrame(stage, fg_color="transparent")
+        viewbar.pack(fill="x", padx=10, pady=(0, 5))
+        self.zoom_menu = ctk.CTkOptionMenu(viewbar, values=list(ZOOM_LEVELS),
+                                          command=self.change_zoom, width=86)
+        self.zoom_menu.set("Fit")
+        self.zoom_menu.pack(side="left", padx=(0, 4))
+        self.focus_button = self.button(viewbar, "Focus view", self.toggle_focus, secondary=True)
+        self.focus_button.pack(side="left", padx=4)
+        self.view_button = self.button(viewbar, "View only", self.toggle_view_only, secondary=True)
+        self.view_button.pack(side="left", padx=4)
+        self.frame_label = self.label(viewbar, "", 11, color="#dce6f8")
+        self.frame_label.pack(side="right", padx=4)
+        viewport = tk.Frame(stage, background="#10192b")
+        viewport.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+        self.screen = tk.Canvas(viewport, background="#10192b", highlightthickness=0, takefocus=True)
+        self.screen.grid(row=0, column=0, sticky="nsew")
+        xscroll = tk.Scrollbar(viewport, orient="horizontal", command=self.screen.xview)
+        yscroll = tk.Scrollbar(viewport, orient="vertical", command=self.screen.yview)
+        xscroll.grid(row=1, column=0, sticky="ew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        self.screen.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
+        self.screen.bind("<Configure>", self.resize_view)
         toolbar = ctk.CTkFrame(stage, fg_color="transparent")
         toolbar.pack(fill="x", padx=10, pady=(0, 10))
         self.muted = tk.BooleanVar()
@@ -104,8 +136,12 @@ class App:
         self.share_button.pack(side="left", padx=8)
         self.control_button = self.button(toolbar, "Pause control", self.toggle_control, secondary=True)
         self.control_button.pack(side="left", padx=8)
+        self.quality_menu = ctk.CTkOptionMenu(stage, values=["Standard", "HD"],
+                                             command=self.change_quality, width=100)
+        self.quality_menu.set("Standard")
 
         sidebar = self.card(self.workspace)
+        self.sidebar = sidebar
         sidebar.grid(row=0, column=1, sticky="nsew")
         self.label(sidebar, "Video call", 16, True).pack(anchor="w", padx=13, pady=(9, 4))
         self.remote_video = self.label(sidebar, "Peer camera off", 13, color="#c2d0e7")
@@ -163,6 +199,14 @@ class App:
         host_state = "normal" if self.session and self.session.host else "disabled"
         self.share_button.configure(state=host_state)
         self.control_button.configure(state=host_state if self.input_api else "disabled")
+        viewer_state = "normal" if self.session and not self.session.host else "disabled"
+        for widget in (self.zoom_menu, self.focus_button, self.view_button):
+            widget.configure(state=viewer_state)
+        self.quality_menu.configure(state=host_state)
+        if host_state == "normal":
+            self.quality_menu.pack(anchor="w", padx=15, pady=(0, 8))
+        else:
+            self.quality_menu.pack_forget()
 
     def toggle_camera(self):
         if self.session:
@@ -232,10 +276,89 @@ class App:
         except (OSError, ValueError, Image.DecompressionBombError):
             return
 
-    def placeholder(self):
+    def clear_screen(self, message):
+        self.frame_image = None
+        self.screen_size = None
+        self.photo = None
+        self.screen_item = None
+        self.screen_layout = None
         self.screen.delete("all")
-        self.screen.create_text(20, 20, anchor="nw", fill="white",
-                                text="The remote screen appears here after approval.")
+        self.screen.configure(scrollregion=(0, 0, 1, 1))
+        self.screen.xview_moveto(0)
+        self.screen.yview_moveto(0)
+        self.frame_label.configure(text="")
+        self.screen.create_text(20, 20, anchor="nw", fill="white", text=message)
+
+    def placeholder(self):
+        self.clear_screen("The remote screen appears here after approval.")
+
+    def change_zoom(self, zoom):
+        self.send_input(["release"])
+        self.zoom = zoom
+        self.screen_layout = None
+        self.screen.xview_moveto(0)
+        self.screen.yview_moveto(0)
+        self.render_frame()
+
+    def resize_view(self, event=None):
+        if not self.resize_pending:
+            self.resize_pending = True
+            self.root.after_idle(self.finish_resize)
+
+    def finish_resize(self):
+        self.resize_pending = False
+        self.render_frame()
+
+    def toggle_focus(self):
+        self.send_input(["release"])
+        self.focus_view = not self.focus_view
+        if self.focus_view:
+            self.sidebar.grid_remove()
+            self.connection_panel.pack_forget()
+            self.workspace.columnconfigure(1, minsize=0)
+        else:
+            self.workspace.columnconfigure(1, minsize=310)
+            self.sidebar.grid()
+            self.connection_panel.pack(before=self.status_label, fill="x", padx=20, pady=(0, 10))
+        self.focus_button.configure(text="Restore panels" if self.focus_view else "Focus view")
+        self.resize_view()
+
+    def toggle_view_only(self):
+        self.send_input(["release"])
+        self.view_only = not self.view_only
+        self.view_button.configure(text="Enable input" if self.view_only else "View only")
+        self.screen.configure(cursor="arrow" if self.view_only else "crosshair")
+
+    def change_quality(self, quality):
+        if self.session and self.session.host:
+            self.session.screen_hd = quality == "HD"
+
+    def render_frame(self):
+        if self.frame_image is None:
+            return
+        viewport = (self.screen.winfo_width(), self.screen.winfo_height())
+        size, origin, extent = view_geometry(self.frame_image.size, viewport, self.zoom)
+        layout = size, origin, extent
+        image = self.frame_image
+        if size != image.size:
+            image = image.resize(size, Image.Resampling.BILINEAR)
+        self.photo = ImageTk.PhotoImage(image)
+        self.screen_size, self.screen_origin = size, origin
+        if self.screen_item is None:
+            self.screen.delete("all")
+            self.screen_item = self.screen.create_image(*origin, anchor="nw", image=self.photo)
+        else:
+            self.screen.coords(self.screen_item, *origin)
+            self.screen.itemconfigure(self.screen_item, image=self.photo)
+        if layout != self.screen_layout:
+            self.screen.configure(scrollregion=(0, 0, *extent))
+            if self.zoom == "Fit":
+                self.screen.xview_moveto(0)
+                self.screen.yview_moveto(0)
+            self.screen_layout = layout
+        fw, fh = self.frame_image.size
+        percent = round(100 * size[0] / fw)
+        self.frame_label.configure(text=f"{fw}×{fh} | {percent}%")
 
     def copy_invite(self):
         if self.invite.get():
@@ -349,6 +472,14 @@ class App:
             self.session = None
         self.release_inputs()
         self.invite.set("")
+        if self.focus_view:
+            self.toggle_focus()
+        self.zoom = "Fit"
+        self.zoom_menu.set("Fit")
+        self.view_only = False
+        self.view_button.configure(text="View only")
+        self.screen.configure(cursor="arrow")
+        self.quality_menu.set("Standard")
         self.screen_size = None
         self.photo = None
         self.camera_photo = None
@@ -386,13 +517,21 @@ class App:
             self.message.delete(0, "end")
 
     def send_input(self, items):
-        if self.session and not self.session.host and self.screen_size:
+        if (self.session and not self.session.host and self.screen_size
+                and (not self.view_only or items == ["release"])):
             self.session.send(b"I", json.dumps(items).encode())
 
     def pointer(self, event, action):
-        if not self.screen_size:
+        if not self.screen_size or self.view_only:
             return
-        width, height = self.screen_size
+        point = normalized_pointer(self.screen.canvasx(event.x), self.screen.canvasy(event.y),
+                                   self.screen_size, self.screen_origin)
+        if point is None:
+            if action == "up":
+                self.send_input(["release"])
+            return
+        if action == "up" and event.num in (4, 5):
+            return
         if action == "down":
             self.screen.focus_set()
         if action == "move":
@@ -406,9 +545,7 @@ class App:
             button = 1 if event.delta > 0 else -1
         else:
             button = event.num if action in ("up", "down") else 0
-        x = max(0, min(1, (event.x - self.screen_origin[0]) / max(1, width - 1)))
-        y = max(0, min(1, (event.y - self.screen_origin[1]) / max(1, height - 1)))
-        self.send_input([action, x, y, button])
+        self.send_input([action, *point, button])
 
     def key(self, event, action):
         self.send_input([action, KEYS.get(event.keysym, event.keysym.lower())])
@@ -467,21 +604,15 @@ class App:
         except queue.Empty:
             return
         if not data:
-            self.screen_size = None
-            self.screen.delete("all")
-            self.screen.create_text(20, 20, anchor="nw", fill="white", text="Peer paused screen sharing.")
+            self.send_input(["release"])
+            self.clear_screen("Peer paused screen sharing.")
             return
         try:
             with Image.open(BytesIO(data), formats=["JPEG"]) as image:
-                if image.width > 1280 or image.height > 800:
+                if not valid_frame_size(image.size):
                     raise ValueError("Unexpected screen size.")
-                image.thumbnail((max(1, self.screen.winfo_width()), max(1, self.screen.winfo_height())))
-                self.screen_size = image.size
-                self.photo = ImageTk.PhotoImage(image)
-            self.screen.delete("all")
-            self.screen_origin = ((self.screen.winfo_width() - self.screen_size[0]) // 2,
-                                  (self.screen.winfo_height() - self.screen_size[1]) // 2)
-            self.screen.create_image(*self.screen_origin, anchor="nw", image=self.photo)
+                self.frame_image = image.copy()
+            self.render_frame()
         except (OSError, ValueError, Image.DecompressionBombError):
             self.end()
             self.status.set("Session ended after an invalid screen frame.")
@@ -570,9 +701,7 @@ class App:
             self.set_session_controls()
             self.status.set("Connected • Microphone follows Mute mic • End session disconnects both laptops")
             if payload.host:
-                self.screen.delete("all")
-                self.screen.create_text(20, 20, anchor="nw", fill="white",
-                                        text="Your screen is being shared. Use the controls below to pause access.")
+                self.clear_screen("Your screen is being shared. Use the controls below to pause access.")
 
     def receive_file_if_current(self, session, payload):
         if self.session is session and not session.closed.is_set():
