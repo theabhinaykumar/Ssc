@@ -2,11 +2,13 @@
 import json
 import queue
 import socket
+import struct
 import threading
 import time
 
 from file_transfer import FileTransfer
 from screen_view import encode_screen
+from link_monitor import LinkMonitor, stream_profile
 from transport import pack, receive
 
 HEARTBEAT_INTERVAL = 2
@@ -19,6 +21,10 @@ class Session:
         self.closed = threading.Event()
         self.close_lock = threading.Lock()
         self.disconnect_reason = None
+        self.link = LinkMonitor()
+        self.ending = threading.Event()
+        self.peer_ended = False
+        self.probe_replies = queue.Queue(4)
         self.controls = queue.Queue(128)
         self.outgoing_audio = queue.Queue(8)
         self.incoming_audio = queue.Queue(8)
@@ -61,22 +67,56 @@ class Session:
         self.files.cleanup()
 
     def send(self, kind, payload):
-        self.offer(self.controls, (kind, payload))
+        if kind == b'I':
+            try:
+                self.controls.put_nowait((kind, payload))
+            except queue.Full:
+                self.close('Input queue overloaded; session ended safely.')
+        else:
+            self.offer(self.controls, (kind, payload))
+
+    def end_gracefully(self):
+        self.ending.set()
+        self.closed.wait(.25)
+        self.close()
+
+    def send_packet(self, kind, payload=b''):
+        packet = pack(kind, payload)
+        start = time.monotonic()
+        self.conn.sendall(packet)
+        self.link.tx += len(packet)
+        if kind == b'J' and payload:
+            self.link.frames += 1
+            self.link.send_ms = .7 * self.link.send_ms + .3 * (time.monotonic() - start) * 1000
 
     def write(self):
         last = time.monotonic()
+        probe = 0
         try:
             while not self.closed.is_set():
+                if self.ending.is_set():
+                    self.send_packet(b'X')
+                    self.close()
+                    return
+                now = time.monotonic()
+                if now - probe >= 1:
+                    self.send_packet(b'Q', struct.pack('!d', now))
+                    probe = now
+                try:
+                    reply = self.probe_replies.get_nowait()
+                    self.send_packet(b'R', reply)
+                except queue.Empty:
+                    pass
                 for source in (self.controls, self.outgoing_audio, self.outgoing_video,
                                self.outgoing_frame, self.outgoing_files):
                     try:
                         kind, payload = source.get_nowait()
                     except queue.Empty:
                         continue
-                    self.conn.sendall(pack(kind, payload))
+                    self.send_packet(kind, payload)
                     last = time.monotonic()
                 if time.monotonic() - last >= HEARTBEAT_INTERVAL:
-                    self.conn.sendall(pack(b"P"))
+                    self.send_packet(b"P")
                     last = time.monotonic()
                 self.closed.wait(0.008)
         except (OSError, ValueError) as error:
@@ -86,7 +126,16 @@ class Session:
         try:
             while not self.closed.is_set():
                 kind, payload = receive(self.conn)
-                if kind == b"C":
+                self.link.rx += 5 + len(payload)
+                if kind == b"X":
+                    self.peer_ended = True
+                    self.close("Peer ended the session.")
+                    return
+                if kind == b"Q" and len(payload) == 8:
+                    self.offer(self.probe_replies, payload)
+                elif kind == b"R" and len(payload) == 8:
+                    self.link.reply(struct.unpack("!d", payload)[0])
+                elif kind == b"C":
                     self.events.put(("chat", (self, payload.decode("utf-8", "replace"))), timeout=2)
                 elif kind == b"A" and len(payload) == 640:
                     self.offer(self.incoming_audio, payload)
@@ -96,6 +145,8 @@ class Session:
                     self.files.packet(kind, payload)
                 elif kind == b"J" and not self.host:
                     self.latest(self.incoming_frame, payload)
+                    if payload:
+                        self.link.frames += 1
                 elif kind == b"I" and self.host:
                     self.events.put(("input", (self, json.loads(payload))), timeout=2)
                 elif kind != b"P":
@@ -162,13 +213,19 @@ class Session:
                         self.closed.wait(0.1)
                         continue
                     previously_shared = True
+                    fps, budget, scale = stream_profile(self.link.state())
                     if self.outgoing_frame.empty():
                         shot = screen.grab(monitor)
                         picture = Image.frombytes("RGB", shot.size, shot.rgb)
-                        frame = encode_screen(picture, self.screen_hd)
+                        if scale < 1:
+                            limit = (1920, 1080) if self.screen_hd else (1280, 800)
+                            if picture.height > picture.width:
+                                limit = limit[::-1]
+                            picture.thumbnail(tuple(max(1, int(n * scale)) for n in limit))
+                        frame = encode_screen(picture, self.screen_hd, max_bytes=budget)
                         if frame is not None:
                             self.offer(self.outgoing_frame, (b"J", frame))
-                    self.closed.wait(0.1)
+                    self.closed.wait(1 / fps)
         except Exception as error:
             if not self.closed.is_set():
                 self.sharing = False
